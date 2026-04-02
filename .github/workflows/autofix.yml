@@ -1,0 +1,127 @@
+name: Auto-fix Failing CI
+
+on:
+  workflow_call:
+    inputs:
+      ci-workflow-name:
+        description: "Name of the CI workflow to watch for failures"
+        type: string
+        default: "CI"
+      branch-prefix:
+        description: "Only auto-fix branches matching this prefix"
+        type: string
+        default: "claude/"
+      setup-command:
+        description: "Command to install project dependencies"
+        type: string
+        default: "pip install -r requirements-dev.txt"
+      fix-prompt:
+        description: "Additional instructions for Claude beyond the default"
+        type: string
+        default: ""
+      max-turns:
+        type: number
+        default: 15
+
+jobs:
+  autofix:
+    if: >
+      github.event.workflow_run.conclusion == 'failure'
+      && github.event.workflow_run.head_branch != 'main'
+      && startsWith(github.event.workflow_run.head_branch, inputs.branch-prefix)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_branch }}
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: ${{ inputs.setup-command }}
+
+      - name: Fetch CI logs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh run view ${{ github.event.workflow_run.id }} --log-failed > /tmp/ci-failure.log 2>&1 || true
+          echo "::group::CI failure log (last 200 lines)"
+          tail -200 /tmp/ci-failure.log
+          echo "::endgroup::"
+
+      - name: Create fix worktree
+        id: worktree
+        run: |
+          FAIL_BRANCH="${{ github.event.workflow_run.head_branch }}"
+          FIX_BRANCH="claude/autofix-${FAIL_BRANCH##*/}-$(date +%s)"
+          WORKTREE_DIR="../autofix-worktree"
+          git worktree add "$WORKTREE_DIR" -b "$FIX_BRANCH" "$FAIL_BRANCH"
+          echo "fix_branch=$FIX_BRANCH" >> "$GITHUB_OUTPUT"
+          echo "worktree_dir=$WORKTREE_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Run Claude auto-fix
+        working-directory: ${{ steps.worktree.outputs.worktree_dir }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          claude -p "$(cat <<'PROMPT'
+          CI failed on this branch. The failure log is at /tmp/ci-failure.log.
+
+          1. Read /tmp/ci-failure.log to understand what failed
+          2. Fix the code — lint errors, test failures, import issues, etc.
+          3. Verify your fixes pass locally
+          4. Stage and commit your fixes with a descriptive message
+          ${{ inputs.fix-prompt }}
+          PROMPT
+          )" \
+            --allowedTools Read,Write,Shell \
+            --max-turns ${{ inputs.max-turns }}
+
+      - name: Push fix branch
+        working-directory: ${{ steps.worktree.outputs.worktree_dir }}
+        run: |
+          if git log "${{ github.event.workflow_run.head_branch }}..HEAD" --oneline | grep -q .; then
+            git push -u origin "${{ steps.worktree.outputs.fix_branch }}"
+          else
+            echo "No commits made — Claude couldn't fix it."
+            exit 0
+          fi
+
+      - name: Open PR
+        working-directory: ${{ steps.worktree.outputs.worktree_dir }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          FAIL_BRANCH="${{ github.event.workflow_run.head_branch }}"
+          if git log "${FAIL_BRANCH}..HEAD" --oneline | grep -q .; then
+            gh pr create \
+              --base "$FAIL_BRANCH" \
+              --title "fix: auto-fix CI failure on ${FAIL_BRANCH}" \
+              --body "$(cat <<EOF
+          ## Auto-fix for CI failure
+
+          **Failed run:** ${{ github.event.workflow_run.html_url }}
+          **Failed branch:** \`${FAIL_BRANCH}\`
+
+          Claude Code attempted to fix the failing CI. Review carefully before merging.
+
+          ### Changes
+          $(git log "${FAIL_BRANCH}..HEAD" --oneline)
+          EOF
+          )"
+          fi
+
+      - name: Cleanup worktree
+        if: always()
+        run: git worktree remove "${{ steps.worktree.outputs.worktree_dir }}" --force 2>/dev/null || true
